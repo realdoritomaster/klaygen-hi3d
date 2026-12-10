@@ -92,3 +92,8 @@ include = ["sparc3d", "sparc3d.*", "kiln_hi3d", "kiln_hi3d.*"]
 [tool.setuptools.package-data]
 # Apache-2.0 section 4(a): redistribute the vendored FlexiCubes with its license.
 "sparc3d.ops.flexicubes" = ["LICENSE.txt"]
+
+[tool.pytest.ini_options]
+# Kiln addition (kiln-hi3d): the suite runs from any directory without installing the package.
+pythonpath = ["."]
+testpaths = ["tests"]
