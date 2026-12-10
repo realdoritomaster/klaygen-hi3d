@@ -14,6 +14,13 @@ _SPARSE_CONV_FLAG = "_sparc3d_sparse_conv"
 _SPCONV_INT32_BYTE_LIMIT = 2**31 - 1
 """Largest input matrix spconv's implicit-GEMM indexing can address."""
 
+_CHUNKED_PATH_BYTES = 512 << 20
+"""Kiln: convolutions whose float32 feature matrix reaches this size take the chunked path (always below
+the int32 limit above, so the published large-input path is no longer needed)."""
+
+_CHUNK_BYTES = 96 << 20
+"""Kiln: bytes of gathered neighbours (input dtype plus float32 copy) per chunk."""
+
 _spconv_conv_class: Optional[type] = None
 
 
@@ -44,105 +51,109 @@ def _submanifold_conv_class() -> type:
     spconv = _spconv()
 
     class SubMConv3d(spconv.SubMConv3d):
-        def _large_forward(self, input: Any) -> Any:
-            """Evaluate a submanifold convolution without cumm's int32 GEMM limit."""
+        def _neighbour_table(self, input: Any) -> torch.Tensor:
+            """``[N, K]`` int32 input row feeding each output row through each kernel offset, ``-1`` if none.
+
+            Built once from spconv's native submanifold pairs, which list each offset below
+            the centre once and imply its mirror offset.
+            """
             from spconv.pytorch import ops
-            from spconv.pytorch.core import IndiceData
 
-            indice_key = (
-                f"{self.indice_key}_large" if self.indice_key is not None else None
+            _, pairs, pair_counts = ops.get_indice_pairs(
+                input.indices,
+                input.batch_size,
+                input.spatial_shape,
+                _spconv().ConvAlgo.Native,
+                self.kernel_size,
+                self.stride,
+                self.padding,
+                self.dilation,
+                self.output_padding,
+                True,
+                False,
             )
-            data = input.find_indice_pair(indice_key)
-            if data is None:
-                out_indices, pairs, pair_counts = ops.get_indice_pairs(
-                    input.indices,
-                    input.batch_size,
-                    input.spatial_shape,
-                    spconv.ConvAlgo.Native,
-                    self.kernel_size,
-                    self.stride,
-                    self.padding,
-                    self.dilation,
-                    self.output_padding,
-                    True,
-                    False,
-                )
-                data = IndiceData(
-                    out_indices,
-                    input.indices,
-                    pairs,
-                    pair_counts,
-                    input.spatial_shape,
-                    input.spatial_shape,
-                    is_subm=True,
-                    algo=spconv.ConvAlgo.Native,
-                    ksize=self.kernel_size,
-                    stride=self.stride,
-                    padding=self.padding,
-                    dilation=self.dilation,
-                )
-            else:
-                out_indices = data.out_indices
-                pairs = data.indice_pairs
-                pair_counts = data.indice_pair_num
-
-            features = input.features
+            n = input.indices.shape[0]
             kernel_volume = prod(self.kernel_size)
-            weights = self.weight.reshape(
-                self.out_channels, kernel_volume, self.in_channels
-            )
             center = kernel_volume // 2
-            output = torch.empty(
-                (features.shape[0], self.out_channels),
-                dtype=features.dtype,
-                device=features.device,
-            )
-            chunk_rows = 250_000
-            for start in range(0, len(features), chunk_rows):
-                stop = min(start + chunk_rows, len(features))
-                output[start:stop] = features[start:stop] @ weights[:, center, :].T
-
-            def accumulate(
-                source: torch.Tensor,
-                target: torch.Tensor,
-                weight: torch.Tensor,
-            ) -> None:
-                for start in range(0, len(source), chunk_rows):
-                    stop = min(start + chunk_rows, len(source))
-                    contribution = features[source[start:stop]] @ weight.T
-                    output.index_add_(0, target[start:stop], contribution)
-
+            table = torch.full((n, kernel_volume), -1, dtype=torch.int32, device=input.indices.device)
+            table[:, center] = torch.arange(n, dtype=torch.int32, device=table.device)
             for offset in range(center):
                 count = int(pair_counts[offset])
                 source = pairs[0, offset, :count].long()
                 target = pairs[1, offset, :count].long()
-                accumulate(source, target, weights[:, offset, :])
-                accumulate(target, source, weights[:, kernel_volume - 1 - offset, :])
-            if self.bias is not None:
-                output.add_(self.bias)
+                table[target, offset] = source.int()
+                table[source, kernel_volume - 1 - offset] = target.int()
+            del pairs
+            return table
 
-            result = input.replace_feature(output)
-            if indice_key is not None:
-                result.indice_dict[indice_key] = data
-            result.indices = out_indices
-            return result
+        def chunked(
+            self,
+            input: Any,
+            prepare: Optional[Any] = None,
+            out_dtype: Optional[torch.dtype] = None,
+            add_to: Optional[torch.Tensor] = None,
+        ) -> Any:
+            """Submanifold convolution in float32 arithmetic, chunked over output rows.
+
+            Kiln modification (kiln-hi3d): replaces casting the whole cloud to float32, a float32
+            output and a cast back (about 5x the feature bytes at a 1024 decode). Each chunk
+            gathers its neighbours in the input dtype, multiplies in the weight's precision and is
+            written straight into an output of the input dtype.
+
+            Args:
+                input: spconv sparse tensor.
+                prepare: Optional ``prepare(gathered, idx)`` that edits the float32 neighbour
+                    features ``[n, K, C]`` in place before the multiply (a fused norm and
+                    activation); ``idx`` holds their rows. Missing neighbours are zeroed after it.
+                out_dtype: Output dtype; the input's when ``None``.
+                add_to: Optional ``[N, out_channels]`` tensor the result is added into, in
+                    place, after rounding to ``out_dtype`` (a residual shortcut that is not
+                    needed afterwards); it is returned as the features.
+            """
+            key = f"{self.indice_key}_table"
+            cached = input.indice_dict.get(key)
+            if cached is not None and cached[0] == input.indices.data_ptr() and cached[1].shape[0] == input.indices.shape[0]:
+                table = cached[1]
+            else:
+                table = self._neighbour_table(input)
+                input.indice_dict[key] = (input.indices.data_ptr(), table)
+            feats = input.features
+            n = feats.shape[0]
+            kernel_volume = prod(self.kernel_size)
+            weight = self.weight.reshape(self.out_channels, kernel_volume * self.in_channels).float().t().contiguous()
+            bias = self.bias.float() if self.bias is not None else None
+            out_dtype = out_dtype or feats.dtype
+            out = add_to if add_to is not None else torch.empty((n, self.out_channels), dtype=out_dtype, device=feats.device)
+            per_row = kernel_volume * self.in_channels * (feats.element_size() + (8 if prepare else 4))
+            rows = max(1, _CHUNK_BYTES // per_row)
+            for start in range(0, n, rows):
+                idx = table[start:start + rows].long()
+                missing = (idx < 0).unsqueeze(-1)
+                idx.clamp_(min=0)
+                gathered = feats[idx].to(torch.float32)
+                if prepare is not None:
+                    prepare(gathered, idx)
+                gathered.masked_fill_(missing, 0)
+                product = gathered.reshape(idx.shape[0], -1) @ weight
+                del gathered, missing
+                if bias is not None:
+                    product.add_(bias)
+                if add_to is not None:
+                    out[start:start + rows].add_(product.to(out_dtype))
+                else:
+                    out[start:start + rows].copy_(product)
+                del product, idx
+            return input.replace_feature(out)
 
         def forward(self, input: Any) -> Any:
             feats_dtype = input.features.dtype
-            matrix_element_size = max(
-                input.features.element_size(), self.weight.element_size()
-            )
-            input_bytes = input.features.numel() * matrix_element_size
+            float_bytes = input.features.numel() * max(4, self.weight.element_size())
             with torch.autocast("cuda", enabled=False):
+                if float_bytes >= _CHUNKED_PATH_BYTES:
+                    return self.chunked(input)
                 if feats_dtype != self.weight.dtype:
                     input = input.replace_feature(input.features.to(self.weight.dtype))
-                if input_bytes >= _SPCONV_INT32_BYTE_LIMIT:
-                    # Both cumm convolution algorithms flatten the feature matrix
-                    # with int32 indices. Chunked PyTorch GEMMs retain the exact
-                    # native pair traversal for final 1536-scale decoding.
-                    out = self._large_forward(input)
-                else:
-                    out = super().forward(input)
+                out = super().forward(input)
                 if out.features.dtype != feats_dtype:
                     out = out.replace_feature(out.features.to(feats_dtype))
             return out

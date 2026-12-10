@@ -135,7 +135,9 @@ class SparseResBlock3d(nn.Module):
         if self.updown is not None:
             x = self.updown(x)
         h = x.replace(self.norm1(x.feats))
-        h = h.replace(F.silu(h.feats))
+        # Kiln modification (kiln-hi3d): in place on norm1's fresh output, saving a full copy
+        # at the 81k-voxel, 4224-channel output block. Same values.
+        h = h.replace(F.silu(h.feats, inplace=True))
         h = self.conv1(h)
         h = h.replace(self.norm2(h.feats)) * (1 + scale) + shift
         h = h.replace(F.silu(h.feats))

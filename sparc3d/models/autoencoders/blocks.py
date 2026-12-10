@@ -21,16 +21,41 @@ from sparc3d.utils.misc import batch2offset, offset2bincount
 from sparc3d.utils.precision import force_fp32
 
 
-def _flash_attn():
-    """Import flash-attn when serialized attention is first constructed."""
-    try:
-        import flash_attn
-    except ImportError as exc:
-        raise ImportError(
-            "SparconvVAE serialized attention requires flash-attn; "
-            "install sparc3d[inference]"
-        ) from exc
-    return flash_attn
+def window_attention(
+    qkv: torch.Tensor, cu_seqlens: torch.Tensor, patch_size: int, chunk: int = 32768
+) -> torch.Tensor:
+    """Self-attention within each window ``cu_seqlens[i]:cu_seqlens[i+1]`` of packed ``qkv``.
+
+    Kiln modification (kiln-hi3d): replaces flash-attn's varlen kernel with PyTorch
+    scaled_dot_product_attention. Full windows (``patch_size`` long) run batched,
+    ``chunk`` windows at a time; any shorter window runs on its own.
+
+    Args:
+        qkv: ``[N, 3, H, D]`` packed queries, keys and values.
+        cu_seqlens: ``[W + 1]`` int32 window boundaries.
+        patch_size: Length of a full window.
+        chunk: Full windows per SDPA call, bounding peak memory.
+
+    Returns:
+        ``[N, H, D]`` attention output.
+    """
+    import torch.nn.functional as F
+
+    out = torch.empty_like(qkv[:, 0])
+    bounds = cu_seqlens.tolist()
+    full = [a for a, b in zip(bounds[:-1], bounds[1:]) if b - a == patch_size]
+    rest = [(a, b) for a, b in zip(bounds[:-1], bounds[1:]) if b - a != patch_size]
+    if full:
+        starts = torch.tensor(full, device=qkv.device)
+        offsets = torch.arange(patch_size, device=qkv.device)
+        for i in range(0, len(full), chunk):
+            rows = (starts[i:i + chunk, None] + offsets).reshape(-1)
+            q, k, v = qkv[rows].view(-1, patch_size, *qkv.shape[1:]).permute(2, 0, 3, 1, 4)
+            out[rows] = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(-1, *qkv.shape[2:])
+    for a, b in rest:
+        q, k, v = qkv[a:b].permute(1, 2, 0, 3)[:, None]
+        out[a:b] = F.scaled_dot_product_attention(q, k, v)[0].transpose(0, 1)
+    return out
 
 
 _RESNET_SKIP_POINTS = 12_000_000
@@ -51,9 +76,17 @@ bounds the temporaries, not the result."""
 class Swish(nn.Module):
     """``x * sigmoid(x)``."""
 
+    chunk: int = 1 << 22
+    """Elements per chunk (Kiln modification: same arithmetic, no full-size sigmoid temporary)."""
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply the Swish activation elementwise."""
-        return x * torch.sigmoid(x)
+        flat = x.reshape(-1)
+        out = torch.empty_like(flat)
+        for start in range(0, flat.numel(), self.chunk):
+            part = flat[start:start + self.chunk]
+            torch.mul(part, torch.sigmoid(part), out=out[start:start + self.chunk])
+        return out.view(x.shape)
 
 
 class PointGroupNorm(PointModule):
@@ -94,50 +127,113 @@ class PointGroupNorm(PointModule):
         self.weights = nn.Parameter(torch.ones(1, channels))
         self.bias = nn.Parameter(torch.zeros(1, channels))
 
-    @force_fp32(mode="convert_back")
-    def forward(self, point: Point) -> Point:
-        """Normalize ``point.feat`` per batch element and group, in float32."""
-        feat = point.feat
-        batch = point.batch.detach().clone()
+    groups_per_pass: int = 2
+    """Groups normalised per pass. Groups are independent, so this changes memory, not results."""
+
+    def moments(self, feat: torch.Tensor, batch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per (batch element, group) mean and inverse std, ``[B, G]`` float32, published arithmetic.
+
+        Float32 moments accumulated with ``scatter_add`` and ``E[x^2] - mean^2``, a couple of
+        groups at a time. The decoder's occupancy pruning is sensitive to these exact numerics.
+        """
         N, C = feat.shape
         B = int(batch[-1] + 1)
-
         G = self.group
         CP = self.channels_per_group
         feat_group = feat.view(N, G, CP)
-        feat_norm_all = feat.new_zeros((N, G, CP))
+        counts = torch.bincount(batch, minlength=B).float().view(B, 1) * CP
+        means, inv_stds = [], []
+        with torch.amp.autocast(device_type=feat.device.type, enabled=False):
+            for start in range(0, G, self.groups_per_pass):
+                end = min(start + self.groups_per_pass, G)
+                feat_slice = feat_group[:, start:end, :].float()
+                batch_idx = batch.view(-1, 1).expand(-1, end - start).long()
+                sums = feat_slice.new_zeros((B, end - start)).scatter_add(0, batch_idx, feat_slice.sum(dim=2))
+                sums_sq = feat_slice.new_zeros((B, end - start)).scatter_add(
+                    0, batch_idx, feat_slice.square().sum(dim=2)
+                )
+                del feat_slice
+                mean = sums.div_(counts + self.eps)
+                var = sums_sq.div_(counts + self.eps).sub_(mean.square())
+                means.append(mean)
+                inv_stds.append(torch.rsqrt(var + self.eps))
+        return torch.cat(means, 1), torch.cat(inv_stds, 1)
 
-        for start in range(0, G, _GROUP_NORM_SPLIT):
-            end = min(start + _GROUP_NORM_SPLIT, G)
+    def normalize_(
+        self, x: torch.Tensor, rows: torch.Tensor, mean: torch.Tensor, inv_std: torch.Tensor
+    ) -> torch.Tensor:
+        """Normalise float32 ``x`` ``[n, C]`` in place; ``rows`` holds each row's batch element."""
+        G, CP = self.group, self.channels_per_group
+        xg = x.view(-1, G, CP)
+        xg.sub_(mean.index_select(0, rows).unsqueeze(2))
+        xg.mul_(inv_std.index_select(0, rows).unsqueeze(2))
+        xg.mul_(self.weights.float().view(1, G, CP)).add_(self.bias.float().view(1, G, CP))
+        return x
 
-            feat_slice = feat_group[:, start:end, :]
-            sum_feat = feat_slice.sum(dim=2)
-            sum_feat_sq = feat_slice.square().sum(dim=2)
+    def forward(self, point: Point) -> Point:
+        """Normalize ``point.feat`` per batch element and group, in float32.
 
-            # Per-(batch, group) moments, accumulated over the points of each element.
-            batch_idx = batch.view(-1, 1).expand(-1, end - start).long()
-            sums = feat.new_zeros((B, end - start)).scatter_add(0, batch_idx, sum_feat)
-            sums_sq = feat.new_zeros((B, end - start)).scatter_add(
-                0, batch_idx, sum_feat_sq
-            )
-
-            counts = torch.bincount(batch, minlength=B).float().view(B, 1) * CP
-            mean = sums.div_(counts + self.eps)
-            var = sums_sq.div_(counts + self.eps).sub_(mean.square())
-            inv_std = torch.rsqrt(var + self.eps)
-
-            mean_exp = mean.index_select(0, batch).unsqueeze(2)
-            inv_std_exp = inv_std.index_select(0, batch).unsqueeze(2)
-            feat_norm_all[:, start:end, :] = feat_slice.sub(mean_exp).mul_(inv_std_exp)
-
-            del feat_slice, sum_feat, sum_feat_sq, sums, sums_sq
-            del mean, var, inv_std, mean_exp, inv_std_exp
-
-        feat_norm_all = feat_norm_all.view(N, C)
-        feat_norm_all.mul_(self.weights).add_(self.bias)
-
-        point.update_feat(feat_norm_all)
+        Kiln modification (kiln-hi3d): the published arithmetic unchanged, but run a couple of
+        groups at a time and written straight into an output of the input dtype, instead of
+        float32 copies of the whole cloud.
+        """
+        feat = point.feat
+        batch = point.batch.detach().clone().long()
+        N, C = feat.shape
+        G, CP = self.group, self.channels_per_group
+        mean, inv_std = self.moments(feat, batch)
+        out = torch.empty_like(feat)
+        out_group = out.view(N, G, CP)
+        feat_group = feat.view(N, G, CP)
+        weight = self.weights.float().view(1, G, CP)
+        bias = self.bias.float().view(1, G, CP)
+        with torch.amp.autocast(device_type=feat.device.type, enabled=False):
+            for start in range(0, G, self.groups_per_pass):
+                end = min(start + self.groups_per_pass, G)
+                feat_slice = feat_group[:, start:end, :].to(torch.float32, copy=True)
+                feat_slice.sub_(mean[:, start:end].index_select(0, batch).unsqueeze(2))
+                feat_slice.mul_(inv_std[:, start:end].index_select(0, batch).unsqueeze(2))
+                feat_slice.mul_(weight[:, start:end]).add_(bias[:, start:end])
+                out_group[:, start:end, :] = feat_slice
+                del feat_slice
+        point.update_feat(out)
         return point
+
+
+
+def _chunked(feat: torch.Tensor) -> bool:
+    """Whether a convolution over ``feat`` takes the chunked path (Kiln): fusion is used only there."""
+    return feat.numel() * 4 >= sparse_backend._CHUNKED_PATH_BYTES
+
+
+def _norm_swish_conv(
+    norm: "PointGroupNorm",
+    conv: nn.Module,
+    sparse,
+    feat: torch.Tensor,
+    batch: torch.Tensor,
+    *,
+    out_dtype: torch.dtype,
+    act_dtype: torch.dtype | None = None,
+    add_to: torch.Tensor | None = None,
+):
+    """``conv(Swish(norm(feat)))`` with the norm and Swish applied to each chunk's gathered neighbours.
+
+    Kiln addition (kiln-hi3d). ``act_dtype`` is the dtype the published route stores the norm
+    and Swish outputs in (they are rounded to it here too); ``None`` keeps them in float32, as
+    the float32 heads do. Run with autocast disabled.
+    """
+    mean, inv_std = norm.moments(feat, batch)
+
+    def prepare(gathered: torch.Tensor, idx: torch.Tensor) -> None:
+        norm.normalize_(gathered.view(-1, gathered.shape[-1]), batch[idx].reshape(-1), mean, inv_std)
+        if act_dtype is None or act_dtype == torch.float32:
+            gathered.mul_(torch.sigmoid(gathered))
+        else:
+            stored = gathered.to(act_dtype)
+            gathered.copy_(stored * torch.sigmoid(stored))
+
+    return conv.chunked(sparse, prepare=prepare, out_dtype=out_dtype, add_to=add_to)
 
 
 class LayerNormFP32(nn.LayerNorm):
@@ -196,9 +292,23 @@ class SparseClsHead(PointModule):
             ),
         )
 
-    @force_fp32(mode="convert")
     def forward(self, point: Point) -> Point:
         """Return a point whose ``feat`` holds the per-voxel occupancy logits."""
+        # Kiln modification (kiln-hi3d): on large clouds the float32 norm and Swish are applied
+        # per convolution chunk instead of converting the whole cloud to float32 (which also
+        # converted the caller's point in place). Same float32 arithmetic.
+        if _chunked(point.feat):
+            norm, _, conv = self.fc._modules.values()
+            with torch.amp.autocast(device_type=point.feat.device.type, enabled=False):
+                sparse = _norm_swish_conv(norm, conv, point.sparse_conv_feat, point.feat, point.batch.long(),
+                                          out_dtype=torch.float32)
+            head_point = Point(dict(feat=sparse_backend.get_feats(sparse), sparse_conv_feat=sparse, batch=point.batch))
+            head_point.is_sparsified = True
+            return head_point
+        return self._published_forward(point)
+
+    @force_fp32(mode="convert")
+    def _published_forward(self, point: Point) -> Point:
         # Wrap only the tensors the head reads; cloning the whole point here would
         # keep every intermediate of the calling stage alive.
         head_point = Point(
@@ -235,10 +345,25 @@ class ConvOut(PointModule):
             ),
         )
 
-    @force_fp32(mode="convert")
     def forward(self, point: Point) -> Point:
-        """Split the projection into ``point["sdf_sign"]`` and the remaining features."""
-        point = self.conv(point)
+        """Split the projection into ``point["sdf_sign"]`` and the remaining features.
+
+        Kiln modification (kiln-hi3d): the published route converts the whole cloud to float32
+        and keeps float32 group-norm and Swish outputs. Here each convolution chunk normalises
+        and activates the neighbours it gathers instead: the same float32 arithmetic per
+        element, without full-size float32 arrays.
+        """
+        if _chunked(point.feat):
+            norm, _, conv = self._modules["conv"]._modules.values()
+            with torch.amp.autocast(device_type=point.feat.device.type, enabled=False):
+                sparse = _norm_swish_conv(norm, conv, point.sparse_conv_feat, point.feat, point.batch.long(),
+                                          out_dtype=torch.float32)
+            point.sparse_conv_feat = sparse
+            point.feat = sparse_backend.get_feats(sparse)
+        else:
+            point.update_feat(point.feat.float())
+            with torch.amp.autocast(device_type=point.feat.device.type, enabled=False):
+                point = self.conv(point)
         point["sdf_sign"] = point.feat[:, :8]
         point.update_feat(point.feat[:, 8:])
         return point
@@ -317,7 +442,23 @@ class SparseResnetBlock(PointModule):
             shortcut = self.res_conv(point.feat)
         else:
             shortcut = point.feat
-        point.update_feat(shortcut + self.block(point).feat)
+        if not _chunked(point.feat):
+            point.update_feat(shortcut + self.block(point).feat)
+            return point
+        # Kiln modification (kiln-hi3d): on large clouds each norm and Swish is applied per
+        # chunk of the following convolution (rounded to the feature dtype, as published), and
+        # the second convolution adds straight into the shortcut, which is not needed
+        # afterwards. Peak memory: input, middle and output instead of five full arrays.
+        norm1, _, conv1, norm2, _, conv2 = self.block._modules.values()
+        feat, batch = point.feat, point.batch.long()
+        with torch.amp.autocast(device_type=feat.device.type, enabled=False):
+            middle = _norm_swish_conv(norm1, conv1, point.sparse_conv_feat, feat, batch,
+                                      out_dtype=feat.dtype, act_dtype=feat.dtype)
+            hidden = sparse_backend.get_feats(middle)
+            out = _norm_swish_conv(norm2, conv2, middle, hidden, batch, out_dtype=hidden.dtype,
+                                   act_dtype=hidden.dtype, add_to=shortcut)
+            del middle, hidden
+        point.update_feat(sparse_backend.get_feats(out))
         return point
 
 
@@ -340,14 +481,12 @@ class SerializedAttention(PointModule):
 
         Raises:
             ValueError: ``channels`` is not divisible by ``num_heads``.
-            ImportError: flash-attn is not installed.
         """
         super().__init__()
         if channels % num_heads != 0:
             raise ValueError(
                 f"channels {channels} must be divisible by num_heads {num_heads}"
             )
-        self._flash_attn = _flash_attn()
         self.channels = channels
         self.num_heads = num_heads
         self.scale = (channels // num_heads)**-0.5
@@ -430,12 +569,8 @@ class SerializedAttention(PointModule):
 
         qkv = self.qkv(point.feat)[order]
 
-        feat = self._flash_attn.flash_attn_varlen_qkvpacked_func(
-            qkv.half().reshape(-1, 3, H, C // H),
-            cu_seqlens,
-            max_seqlen=self.patch_size,
-            dropout_p=0,
-            softmax_scale=self.scale,
+        feat = window_attention(
+            qkv.half().reshape(-1, 3, H, C // H), cu_seqlens, self.patch_size
         ).reshape(-1, C)
         feat = feat.to(qkv.dtype)[inverse]
 
@@ -533,15 +668,29 @@ class SerializedUnpooling(PointModule):
             requires_grad=False,
         )
 
+    chunk_parents: int | None = None
+    """Parents projected per chunk; ``None`` picks about 16M child features (Kiln)."""
+
     def forward(self, point: Point) -> Point:
         """Split each voxel into eight children and keep the ones predicted occupied."""
-        feat = self.proj(point.feat)
+        # Kiln modification (kiln-hi3d): occupancy first, then the eightfold projection in
+        # chunks of parents, keeping only occupied children, instead of projecting every child
+        # (3 GB at a 1024 decode) and discarding most of them.
+        source = point.feat
         pred_octree = self.cls_head(point).feat
-
-        m, c = feat.shape[0], feat.shape[1] // 8
+        m, c = source.shape[0], self.proj.out_features // 8
         mask = pred_octree.flatten() > 0
-
-        feat = feat.view(m * 8, c)[mask]
+        rows = self.chunk_parents or max(1, (1 << 24) // (8 * c))
+        feat = None
+        filled = 0
+        for start in range(0, m, rows):
+            part = self.proj(source[start:start + rows]).view(-1, c)[mask[start * 8:(start + rows) * 8]]
+            if feat is None:
+                feat = torch.empty((int(mask.sum()), c), dtype=part.dtype, device=part.device)
+            feat[filled:filled + part.shape[0]] = part
+            filled += part.shape[0]
+            del part
+        del source
         grid_coord = point.grid_coord.unsqueeze(1) * 2 + self.inv_grid_coord.unsqueeze(0)
         grid_coord = grid_coord.view(-1, 3)[mask]
         batch = point.batch.unsqueeze(1).expand(-1, 8).flatten()[mask]

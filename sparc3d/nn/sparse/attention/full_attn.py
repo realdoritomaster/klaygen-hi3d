@@ -2,6 +2,8 @@
 
 # Adapted from Microsoft TRELLIS under the MIT License.
 # Modified for SPARC3D: variable-length flash attention only.
+# Kiln modification (kiln-hi3d): flash-attn replaced by xformers (or PyTorch SDPA when xformers is
+# absent), one call per batch element, so no compiled flash-attn wheel is needed on Windows.
 
 from __future__ import annotations
 
@@ -10,32 +12,45 @@ import torch
 from ..basic import SparseTensor
 
 
-def _flash_attn():
-    """Import flash-attn when sparse attention is first executed."""
-    try:
-        import flash_attn
-    except ImportError as exc:
-        raise ImportError(
-            "Sparc3DTransformer attention requires flash-attn; "
-            "install sparc3d[inference]"
-        ) from exc
-    return flash_attn
+import torch.nn.functional as F
 
 
 def _lengths(tensor: SparseTensor) -> list[int]:
     return [span.stop - span.start for span in tensor.layout]
 
 
-def _cumulative(lengths: list[int], device: torch.device) -> torch.Tensor:
-    return torch.tensor(
-        [0, *lengths], device=device, dtype=torch.int32
-    ).cumsum(0, dtype=torch.int32)
+def _xformers_attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """[Lq, H, D], [Lk, H, D], [Lk, H, D] -> [Lq, H, D] with xformers (FlashAttention-2 on Windows)."""
+    import xformers.ops as xops
+
+    return xops.memory_efficient_attention(q[None], k[None], v[None])[0]
+
+
+def _sdpa_attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """[Lq, H, D], [Lk, H, D], [Lk, H, D] -> [Lq, H, D] with PyTorch SDPA, cuDNN kernel first."""
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    backends = [SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+    with sdpa_kernel(backends):
+        out = F.scaled_dot_product_attention(q.transpose(0, 1)[None], k.transpose(0, 1)[None], v.transpose(0, 1)[None])
+    return out[0].transpose(0, 1)
+
+
+def _pick_kernel():
+    try:
+        import xformers.ops  # noqa: F401
+    except ImportError:
+        return _sdpa_attend
+    return _xformers_attend
+
+
+_attend = _pick_kernel()
 
 
 def sparse_scaled_dot_product_attention(
     query: SparseTensor, kv: torch.Tensor | None = None
 ) -> SparseTensor:
-    """Apply variable-length full flash attention over sparse queries.
+    """Apply full attention over each batch element of sparse queries.
 
     Args:
         query: Packed sparse ``qkv`` of shape ``[N, 3, H, D]`` for self-attention,
@@ -50,28 +65,13 @@ def sparse_scaled_dot_product_attention(
         TypeError: ``query`` is not sparse.
         ValueError: ``kv`` does not share the query's batch size.
     """
-    flash_attn = _flash_attn()
     if not isinstance(query, SparseTensor):
         raise TypeError("Sparc3D sparse attention requires sparse queries")
-    query_lengths = _lengths(query)
-    cumulative_query = _cumulative(query_lengths, query.device)
-
+    feats = query.feats
     if kv is None:
-        output = flash_attn.flash_attn_varlen_qkvpacked_func(
-            query.feats, cumulative_query, max(query_lengths)
-        )
-        return query.replace(output)
-
-    batch, length = kv.shape[:2]
-    if batch != query.shape[0]:
+        parts = [_attend(*feats[span].unbind(1)) for span in query.layout]
+        return query.replace(torch.cat(parts, 0))
+    if kv.shape[0] != query.shape[0]:
         raise ValueError("query and context batch sizes must match")
-    key_lengths = [length] * batch
-    output = flash_attn.flash_attn_varlen_kvpacked_func(
-        query.feats,
-        kv.reshape(batch * length, *kv.shape[2:]),
-        cumulative_query,
-        _cumulative(key_lengths, query.device),
-        max(query_lengths),
-        max(key_lengths),
-    )
-    return query.replace(output)
+    parts = [_attend(feats[span], *kv[b].unbind(1)) for b, span in enumerate(query.layout)]
+    return query.replace(torch.cat(parts, 0))

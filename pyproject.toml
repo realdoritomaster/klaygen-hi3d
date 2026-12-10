@@ -6,9 +6,11 @@ requires = [
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sparc3d"
+name = "kiln-hi3d"
 version = "0.1.0"
-description = "SPARC3D — sparse high-resolution 3D reconstruction"
+# Kiln modification (kiln-hi3d): renamed package; the official SPARC3D source plus Kiln's
+# refiner wrapper, changed to run on Windows and 8 GB cards (see MODIFICATIONS.md).
+description = "Hi3D v1.0 (SPARC3D) mesh refinement for the Kiln Blender add-on"
 readme = "README.md"
 # Mixed component rights, including excluded sample media: do not assert a
 # blanket license expression for the whole source archive. See THIRD_PARTY_LICENSES.md.
@@ -17,6 +19,7 @@ readme = "README.md"
 license-files = [
     "LICENSE",
     "NOTICE",
+    "MODIFICATIONS.md",
     "THIRD_PARTY_LICENSES.md",
     "AUTHORS",
     "sparc3d/ops/flexicubes/LICENSE.txt",
@@ -50,10 +53,14 @@ dependencies = [
 # torch wheel, but it is named here because it is a hard runtime requirement
 # rather than an incidental transitive dependency. accelerate backs
 # enable_sequential_cpu_offload().
+# Kiln modification (kiln-hi3d): the stack Kiln installs and tested on Windows 11 with an
+# RTX 5070 Ti (torch 2.7.0+cu128 from the PyTorch index). No flash-attn: attention uses
+# xformers, or PyTorch SDPA when xformers is absent.
 inference = [
-    "spconv-cu120==2.3.6",
-    "flash-attn==2.7.4.post1",
-    "triton>=3.1.0",
+    "spconv-cu126==2.3.8",
+    "xformers==0.0.30",
+    "triton-windows>=3.3,<3.4; sys_platform == 'win32'",
+    "triton>=3.1.0; sys_platform != 'win32'",
     "accelerate>=0.31.0,<2",
 ]
 # Background removal for the demo scripts; not on the refine import graph.
@@ -63,6 +70,7 @@ demo = [
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.6.0",
+    "scipy>=1.11",
 ]
 
 [tool.ruff]
@@ -79,7 +87,7 @@ select = ["E4", "E7", "E9", "F"]
 "sparc3d/ops/flexicubes/flexicubes.py" = ["F403", "F405"]
 
 [tool.setuptools.packages.find]
-include = ["sparc3d", "sparc3d.*"]
+include = ["sparc3d", "sparc3d.*", "kiln_hi3d", "kiln_hi3d.*"]
 
 [tool.setuptools.package-data]
 # Apache-2.0 section 4(a): redistribute the vendored FlexiCubes with its license.
