@@ -1,7 +1,9 @@
 """GPU gate: the standalone refiner reproduces the bake-off's Hi3D results and fits an 8 GB card.
 
-References: C:/Users/noahs/Kiln-refs/bakeoff (inputs, remeshed bases, Aero-Ex Hi3D outputs).
-Weights: C:/Users/noahs/Kiln-refs/hi3d-weights (official Hi3Dv1.0, dinov2-large, clip-vit-large-patch14).
+Set KILN_REFS to a folder holding:
+- bakeoff/: inputs, remeshed bases and the bake-off's Hi3D outputs;
+- hi3d-weights/: the official Hi3Dv1.0, dinov2-large and clip-vit-large-patch14 snapshots.
+Skipped without KILN_REFS or a CUDA GPU.
 """
 import json
 import os
@@ -14,9 +16,10 @@ import trimesh
 from PIL import Image
 from scipy.spatial import cKDTree
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or not os.environ.get("KILN_REFS"),
+                                reason="needs a CUDA GPU and KILN_REFS")
 
-REFS = Path(os.environ.get("KILN_REFS", "C:/Users/noahs/Kiln-refs"))
+REFS = Path(os.environ.get("KILN_REFS", "."))
 W = REFS / "hi3d-weights"
 B = REFS / "bakeoff"
 LOG = REFS / "hi3d-gate.jsonl"
