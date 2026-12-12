@@ -1,5 +1,5 @@
 """PointGroupNorm must normalise per batch element and group exactly like the published module, without
-float32 copies of the whole cloud (Kiln memory rewrite)."""
+float32 copies of the whole cloud (KlayGen memory rewrite)."""
 import pytest
 import torch
 

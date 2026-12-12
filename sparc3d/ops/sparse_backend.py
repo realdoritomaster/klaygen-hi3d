@@ -15,11 +15,11 @@ _SPCONV_INT32_BYTE_LIMIT = 2**31 - 1
 """Largest input matrix spconv's implicit-GEMM indexing can address."""
 
 _CHUNKED_PATH_BYTES = 512 << 20
-"""Kiln: convolutions whose float32 feature matrix reaches this size take the chunked path (always below
+"""KlayGen: convolutions whose float32 feature matrix reaches this size take the chunked path (always below
 the int32 limit above, so the published large-input path is no longer needed)."""
 
 _CHUNK_BYTES = 96 << 20
-"""Kiln: bytes of gathered neighbours (input dtype plus float32 copy) per chunk."""
+"""KlayGen: bytes of gathered neighbours (input dtype plus float32 copy) per chunk."""
 
 _spconv_conv_class: Optional[type] = None
 
@@ -95,7 +95,7 @@ def _submanifold_conv_class() -> type:
         ) -> Any:
             """Submanifold convolution in float32 arithmetic, chunked over output rows.
 
-            Kiln modification (kiln-hi3d): replaces casting the whole cloud to float32, a float32
+            KlayGen modification (klaygen-hi3d): replaces casting the whole cloud to float32, a float32
             output and a cast back (about 5x the feature bytes at a 1024 decode). Each chunk
             gathers its neighbours in the input dtype, multiplies in the weight's precision and is
             written straight into an output of the input dtype.

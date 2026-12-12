@@ -6,11 +6,11 @@ requires = [
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kiln-hi3d"
-version = "0.1.0"
-# Kiln modification (kiln-hi3d): renamed package; the official SPARC3D source plus Kiln's
+name = "klaygen-hi3d"
+version = "1.0.1"
+# KlayGen modification (klaygen-hi3d): renamed package; the official SPARC3D source plus KlayGen's
 # refiner wrapper, changed to run on Windows and 8 GB cards (see MODIFICATIONS.md).
-description = "Hi3D v1.0 (SPARC3D) mesh refinement for the Kiln Blender add-on"
+description = "Hi3D v1.0 (SPARC3D) mesh refinement for the KlayGen Blender add-on"
 readme = "README.md"
 # Mixed component rights, including excluded sample media: do not assert a
 # blanket license expression for the whole source archive. See THIRD_PARTY_LICENSES.md.
@@ -53,7 +53,7 @@ dependencies = [
 # torch wheel, but it is named here because it is a hard runtime requirement
 # rather than an incidental transitive dependency. accelerate backs
 # enable_sequential_cpu_offload().
-# Kiln modification (kiln-hi3d): the stack Kiln installs and tested on Windows 11 with an
+# KlayGen modification (klaygen-hi3d): the stack KlayGen installs and tested on Windows 11 with an
 # RTX 5070 Ti (torch 2.7.0+cu128 from the PyTorch index). No flash-attn: attention uses
 # xformers, or PyTorch SDPA when xformers is absent.
 inference = [
@@ -87,13 +87,13 @@ select = ["E4", "E7", "E9", "F"]
 "sparc3d/ops/flexicubes/flexicubes.py" = ["F403", "F405"]
 
 [tool.setuptools.packages.find]
-include = ["sparc3d", "sparc3d.*", "kiln_hi3d", "kiln_hi3d.*"]
+include = ["sparc3d", "sparc3d.*", "klaygen_hi3d", "klaygen_hi3d.*"]
 
 [tool.setuptools.package-data]
 # Apache-2.0 section 4(a): redistribute the vendored FlexiCubes with its license.
 "sparc3d.ops.flexicubes" = ["LICENSE.txt"]
 
 [tool.pytest.ini_options]
-# Kiln addition (kiln-hi3d): the suite runs from any directory without installing the package.
+# KlayGen addition (klaygen-hi3d): the suite runs from any directory without installing the package.
 pythonpath = ["."]
 testpaths = ["tests"]

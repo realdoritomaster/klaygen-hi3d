@@ -1,12 +1,12 @@
-"""Kiln's entry point to Hi3D v1.0: refine an existing mesh with the official SPARC3D pipeline.
+"""KlayGen's entry point to Hi3D v1.0: refine an existing mesh with the official SPARC3D pipeline.
 
-Kiln addition (kiln-hi3d), licensed with the rest of this repository under the Hi3D Open License 1.0.
+KlayGen addition (klaygen-hi3d), licensed with the rest of this repository under the Hi3D Open License 1.0.
 Differences from calling ``Sparc3DPipeline`` directly:
 - one component on the GPU at a time (encoders, then each transformer, then the VAE), so 8 GB cards fit;
 - any contiguous run of passes, e.g. ``[1024]`` (a single pass) or ``[512, 1024]`` (built up from 512);
 - the result is the full extracted surface (no 1M-face pyfqmr pass, which opens holes), fitted back to the
-  input mesh's bounds; Kiln drops flecks and reduces it itself;
-- progress and cancellation hooks for Kiln's worker.
+  input mesh's bounds; KlayGen drops flecks and reduces it itself;
+- progress and cancellation hooks for KlayGen's worker.
 """
 from __future__ import annotations
 
@@ -109,7 +109,7 @@ class Hi3DRefiner:
         return idx
 
     def count_voxels(self, vertices: np.ndarray, faces: np.ndarray, resolution: int) -> int:
-        """Sparse tokens the first pass at ``resolution`` would use (for Kiln's memory estimate)."""
+        """Sparse tokens the first pass at ``resolution`` would use (for KlayGen's memory estimate)."""
         from sparc3d.pipelines.sparc3d_pipeline import PASS_BUDGETS, STRUCTURE_RESOLUTIONS
         from sparc3d.sparcubes.postprocess import validate_mesh
         i = self._ladder([resolution])[0]

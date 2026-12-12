@@ -1,4 +1,4 @@
-"""The low-memory submanifold convolution (Kiln rewrite) must equal stock spconv in float32 arithmetic and
+"""The low-memory submanifold convolution (KlayGen rewrite) must equal stock spconv in float32 arithmetic and
 return the input's dtype without whole-cloud float32 copies; Swish must stay bit-identical."""
 import pytest
 import torch

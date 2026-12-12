@@ -42,7 +42,7 @@ def test_voxelize_runs_on_windows_triton():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="budget is a CUDA allocator setting")
 def test_memory_budget_resolves_and_restores():
-    from kiln_hi3d.refiner import _memory_budget
+    from klaygen_hi3d.refiner import _memory_budget
     total = torch.cuda.get_device_properties(0).total_memory
     with _memory_budget(4096) as cap:
         assert cap == 4096 << 20

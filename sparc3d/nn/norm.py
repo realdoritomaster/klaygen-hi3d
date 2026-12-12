@@ -18,7 +18,7 @@ class LayerNorm32(nn.LayerNorm):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Normalize ``x`` in float32 and restore its dtype.
 
-        Kiln modification (kiln-hi3d): row chunks written straight into an output of the
+        KlayGen modification (klaygen-hi3d): row chunks written straight into an output of the
         input dtype, instead of float32 copies of the whole tensor (3.4 GB at the
         transformer's 81k-voxel, 4224-channel output block).
         """

@@ -2,7 +2,7 @@
 
 # Adapted from Microsoft TRELLIS under the MIT License.
 # Modified for SPARC3D: variable-length flash attention only.
-# Kiln modification (kiln-hi3d): flash-attn replaced by xformers (or PyTorch SDPA when xformers is
+# KlayGen modification (klaygen-hi3d): flash-attn replaced by xformers (or PyTorch SDPA when xformers is
 # absent), one call per batch element, so no compiled flash-attn wheel is needed on Windows.
 
 from __future__ import annotations

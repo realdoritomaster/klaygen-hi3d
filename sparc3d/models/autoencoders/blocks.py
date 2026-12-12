@@ -26,7 +26,7 @@ def window_attention(
 ) -> torch.Tensor:
     """Self-attention within each window ``cu_seqlens[i]:cu_seqlens[i+1]`` of packed ``qkv``.
 
-    Kiln modification (kiln-hi3d): replaces flash-attn's varlen kernel with PyTorch
+    KlayGen modification (klaygen-hi3d): replaces flash-attn's varlen kernel with PyTorch
     scaled_dot_product_attention. Full windows (``patch_size`` long) run batched,
     ``chunk`` windows at a time; any shorter window runs on its own.
 
@@ -77,7 +77,7 @@ class Swish(nn.Module):
     """``x * sigmoid(x)``."""
 
     chunk: int = 1 << 22
-    """Elements per chunk (Kiln modification: same arithmetic, no full-size sigmoid temporary)."""
+    """Elements per chunk (KlayGen modification: same arithmetic, no full-size sigmoid temporary)."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply the Swish activation elementwise."""
@@ -173,7 +173,7 @@ class PointGroupNorm(PointModule):
     def forward(self, point: Point) -> Point:
         """Normalize ``point.feat`` per batch element and group, in float32.
 
-        Kiln modification (kiln-hi3d): the published arithmetic unchanged, but run a couple of
+        KlayGen modification (klaygen-hi3d): the published arithmetic unchanged, but run a couple of
         groups at a time and written straight into an output of the input dtype, instead of
         float32 copies of the whole cloud.
         """
@@ -202,7 +202,7 @@ class PointGroupNorm(PointModule):
 
 
 def _chunked(feat: torch.Tensor) -> bool:
-    """Whether a convolution over ``feat`` takes the chunked path (Kiln): fusion is used only there."""
+    """Whether a convolution over ``feat`` takes the chunked path (KlayGen): fusion is used only there."""
     return feat.numel() * 4 >= sparse_backend._CHUNKED_PATH_BYTES
 
 
@@ -219,7 +219,7 @@ def _norm_swish_conv(
 ):
     """``conv(Swish(norm(feat)))`` with the norm and Swish applied to each chunk's gathered neighbours.
 
-    Kiln addition (kiln-hi3d). ``act_dtype`` is the dtype the published route stores the norm
+    KlayGen addition (klaygen-hi3d). ``act_dtype`` is the dtype the published route stores the norm
     and Swish outputs in (they are rounded to it here too); ``None`` keeps them in float32, as
     the float32 heads do. Run with autocast disabled.
     """
@@ -294,7 +294,7 @@ class SparseClsHead(PointModule):
 
     def forward(self, point: Point) -> Point:
         """Return a point whose ``feat`` holds the per-voxel occupancy logits."""
-        # Kiln modification (kiln-hi3d): on large clouds the float32 norm and Swish are applied
+        # KlayGen modification (klaygen-hi3d): on large clouds the float32 norm and Swish are applied
         # per convolution chunk instead of converting the whole cloud to float32 (which also
         # converted the caller's point in place). Same float32 arithmetic.
         if _chunked(point.feat):
@@ -348,7 +348,7 @@ class ConvOut(PointModule):
     def forward(self, point: Point) -> Point:
         """Split the projection into ``point["sdf_sign"]`` and the remaining features.
 
-        Kiln modification (kiln-hi3d): the published route converts the whole cloud to float32
+        KlayGen modification (klaygen-hi3d): the published route converts the whole cloud to float32
         and keeps float32 group-norm and Swish outputs. Here each convolution chunk normalises
         and activates the neighbours it gathers instead: the same float32 arithmetic per
         element, without full-size float32 arrays.
@@ -445,7 +445,7 @@ class SparseResnetBlock(PointModule):
         if not _chunked(point.feat):
             point.update_feat(shortcut + self.block(point).feat)
             return point
-        # Kiln modification (kiln-hi3d): on large clouds each norm and Swish is applied per
+        # KlayGen modification (klaygen-hi3d): on large clouds each norm and Swish is applied per
         # chunk of the following convolution (rounded to the feature dtype, as published), and
         # the second convolution adds straight into the shortcut, which is not needed
         # afterwards. Peak memory: input, middle and output instead of five full arrays.
@@ -669,11 +669,11 @@ class SerializedUnpooling(PointModule):
         )
 
     chunk_parents: int | None = None
-    """Parents projected per chunk; ``None`` picks about 16M child features (Kiln)."""
+    """Parents projected per chunk; ``None`` picks about 16M child features (KlayGen)."""
 
     def forward(self, point: Point) -> Point:
         """Split each voxel into eight children and keep the ones predicted occupied."""
-        # Kiln modification (kiln-hi3d): occupancy first, then the eightfold projection in
+        # KlayGen modification (klaygen-hi3d): occupancy first, then the eightfold projection in
         # chunks of parents, keeping only occupied children, instead of projecting every child
         # (3 GB at a 1024 decode) and discarding most of them.
         source = point.feat

@@ -1,9 +1,9 @@
 """GPU gate: the standalone refiner reproduces the bake-off's Hi3D results and fits an 8 GB card.
 
-Set KILN_REFS to a folder holding:
+Set KLAYGEN_REFS to a folder holding:
 - bakeoff/: inputs, remeshed bases and the bake-off's Hi3D outputs;
 - hi3d-weights/: the official Hi3Dv1.0, dinov2-large and clip-vit-large-patch14 snapshots.
-Skipped without KILN_REFS or a CUDA GPU.
+Skipped without KLAYGEN_REFS or a CUDA GPU.
 """
 import json
 import os
@@ -16,10 +16,10 @@ import trimesh
 from PIL import Image
 from scipy.spatial import cKDTree
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or not os.environ.get("KILN_REFS"),
-                                reason="needs a CUDA GPU and KILN_REFS")
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or not os.environ.get("KLAYGEN_REFS"),
+                                reason="needs a CUDA GPU and KLAYGEN_REFS")
 
-REFS = Path(os.environ.get("KILN_REFS", "."))
+REFS = Path(os.environ.get("KLAYGEN_REFS", "."))
 W = REFS / "hi3d-weights"
 B = REFS / "bakeoff"
 LOG = REFS / "hi3d-gate.jsonl"
@@ -45,7 +45,7 @@ def _chamfer(a, b, n=200_000):
 
 @pytest.fixture(scope="module")
 def refiner():
-    from kiln_hi3d import Hi3DRefiner
+    from klaygen_hi3d import Hi3DRefiner
     return Hi3DRefiner(W / "Hi3Dv1.0", W / "dinov2-large", W / "clip-vit-large-patch14")
 
 
@@ -120,7 +120,7 @@ def test_trellis2_orc_single_matches_bakeoff(refiner):
 
 
 def test_count_voxels_matches_the_pass(refiner):
-    """The token count Kiln's memory estimate uses is the one the pass itself voxelizes."""
+    """The token count KlayGen's memory estimate uses is the one the pass itself voxelizes."""
     base = _load(B / "results" / "orc_t2" / "remeshed.glb")
     v, f = np.asarray(base.vertices), np.asarray(base.faces)
     assert refiner.count_voxels(v, f, 1024) == 81248

@@ -27,7 +27,7 @@ def point_to_mesh(point: Point, consume: bool = False) -> Mesh:
 
     Args:
         point: Single-batch decoded point cloud.
-        consume: Kiln addition (kiln-hi3d). Drop the point's ``feat``, ``grid_coord`` and
+        consume: KlayGen addition (klaygen-hi3d). Drop the point's ``feat``, ``grid_coord`` and
             ``sdf_sign`` and every intermediate as soon as the next step has what it needs,
             so FlexiCubes starts with about a third of the memory in use. Same operations,
             same result; the point is unusable afterwards.

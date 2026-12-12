@@ -1,4 +1,4 @@
-"""kiln-hi3d: Hi3D v1.0 refinement for Kiln (Hi3D Open License 1.0)."""
+"""klaygen-hi3d: Hi3D v1.0 refinement for KlayGen (Hi3D Open License 1.0)."""
 import os
 
 # Keep large cached blocks whole so the 1-1.5 GB feature arrays of a 1024 decode can reuse

@@ -1,4 +1,4 @@
-"""LayerNorm32 (Kiln: row chunks) must stay bit-identical to the published float32 formula, without whole-tensor
+"""LayerNorm32 (KlayGen: row chunks) must stay bit-identical to the published float32 formula, without whole-tensor
 float32 copies."""
 import pytest
 import torch
